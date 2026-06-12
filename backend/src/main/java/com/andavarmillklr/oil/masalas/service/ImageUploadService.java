@@ -1,5 +1,8 @@
 package com.andavarmillklr.oil.masalas.service;
 
+import com.cloudinary.Cloudinary;
+import com.cloudinary.utils.ObjectUtils;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
 
@@ -7,35 +10,45 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.Map;
 import java.util.UUID;
 
 /**
  * ImageUploadService - Handles saving product images.
- *
- * For local development, this saves images to a "product-images" folder
- * in the project root. When deployed to production, this can be swapped
- * out for Cloudinary or AWS S3.
+ * Uses Cloudinary for cloud storage (required for Koyeb/Render deployments).
+ * Falls back to local filesystem if Cloudinary is not configured.
  */
 @Service
 public class ImageUploadService {
 
-    // Directory where images will be saved locally
     private final String UPLOAD_DIR = "product-images/";
+    private final Cloudinary cloudinary;
+    private final boolean isCloudinaryConfigured;
 
-    public ImageUploadService() {
-        // Create the directory if it doesn't exist when the service starts
-        try {
-            Path uploadPath = Paths.get(UPLOAD_DIR);
-            if (!Files.exists(uploadPath)) {
-                Files.createDirectories(uploadPath);
+    public ImageUploadService(@Value("${cloudinary.url}") String cloudinaryUrl) {
+        // Initialize Cloudinary if a real URL is provided
+        if (cloudinaryUrl != null && !cloudinaryUrl.contains("my_key:my_secret")) {
+            this.cloudinary = new Cloudinary(cloudinaryUrl);
+            this.isCloudinaryConfigured = true;
+            System.out.println("Cloudinary initialized successfully.");
+        } else {
+            this.cloudinary = null;
+            this.isCloudinaryConfigured = false;
+            System.out.println("Cloudinary NOT configured. Falling back to local storage.");
+            // Local directory creation
+            try {
+                Path uploadPath = Paths.get(UPLOAD_DIR);
+                if (!Files.exists(uploadPath)) {
+                    Files.createDirectories(uploadPath);
+                }
+            } catch (IOException e) {
+                System.err.println("Could not create upload directory: " + e.getMessage());
             }
-        } catch (IOException e) {
-            System.err.println("Could not create upload directory: " + e.getMessage());
         }
     }
 
     /**
-     * Save an uploaded file to the local filesystem.
+     * Save an uploaded file to Cloudinary (or local filesystem).
      *
      * @param file The uploaded file
      * @return The URL path where the image can be accessed
@@ -45,47 +58,57 @@ public class ImageUploadService {
             throw new RuntimeException("Failed to store empty file.");
         }
 
-        // Generate a unique file name to prevent overwriting
-        // e.g., "coconut.png" -> "123e4567-e89b-12d3-a456-426614174000_coconut.png"
-        String originalFilename = file.getOriginalFilename();
-        if (originalFilename == null) {
-            originalFilename = "image.png";
+        if (isCloudinaryConfigured) {
+            // Upload to Cloudinary
+            Map uploadResult = cloudinary.uploader().upload(file.getBytes(), ObjectUtils.emptyMap());
+            return uploadResult.get("secure_url").toString();
+        } else {
+            // Local Fallback
+            String originalFilename = file.getOriginalFilename();
+            if (originalFilename == null) {
+                originalFilename = "image.png";
+            }
+            originalFilename = originalFilename.replaceAll("[^a-zA-Z0-9.-]", "_");
+            String uniqueFilename = UUID.randomUUID().toString() + "_" + originalFilename;
+
+            Path destinationFile = Paths.get(UPLOAD_DIR).resolve(Paths.get(uniqueFilename))
+                    .normalize().toAbsolutePath();
+            file.transferTo(destinationFile);
+            return "/product-images/" + uniqueFilename;
         }
-        
-        // Remove spaces and special characters from filename
-        originalFilename = originalFilename.replaceAll("[^a-zA-Z0-9.-]", "_");
-        
-        String uniqueFilename = UUID.randomUUID().toString() + "_" + originalFilename;
-
-        // Save the file
-        Path destinationFile = Paths.get(UPLOAD_DIR).resolve(Paths.get(uniqueFilename))
-                .normalize().toAbsolutePath();
-
-        file.transferTo(destinationFile);
-
-        // Return the URL path where the frontend can access it
-        // application.properties maps "/product-images/**" to "file:./product-images/"
-        return "/product-images/" + uniqueFilename;
     }
 
     /**
-     * Delete an image from the local filesystem.
+     * Delete an image from Cloudinary (or local filesystem).
      *
-     * @param imageUrl The URL path of the image (e.g., "/product-images/123_abc.png")
+     * @param imageUrl The URL path of the image
      */
     public void deleteImage(String imageUrl) {
-        if (imageUrl == null || !imageUrl.startsWith("/product-images/")) {
+        if (imageUrl == null) {
             return;
         }
 
-        try {
-            // Extract the filename from the URL
-            String filename = imageUrl.substring("/product-images/".length());
-            Path fileToDelete = Paths.get(UPLOAD_DIR).resolve(filename).normalize().toAbsolutePath();
-            
-            Files.deleteIfExists(fileToDelete);
-        } catch (IOException e) {
-            System.err.println("Failed to delete image: " + e.getMessage());
+        if (isCloudinaryConfigured && imageUrl.contains("cloudinary.com")) {
+            try {
+                // Extract public ID from Cloudinary URL
+                // Example URL: https://res.cloudinary.com/cloudname/image/upload/v12345/public_id.png
+                String[] parts = imageUrl.split("/");
+                String filename = parts[parts.length - 1];
+                String publicId = filename.substring(0, filename.lastIndexOf('.'));
+                
+                cloudinary.uploader().destroy(publicId, ObjectUtils.emptyMap());
+            } catch (IOException e) {
+                System.err.println("Failed to delete image from Cloudinary: " + e.getMessage());
+            }
+        } else if (imageUrl.startsWith("/product-images/")) {
+            // Local Deletion
+            try {
+                String filename = imageUrl.substring("/product-images/".length());
+                Path fileToDelete = Paths.get(UPLOAD_DIR).resolve(filename).normalize().toAbsolutePath();
+                Files.deleteIfExists(fileToDelete);
+            } catch (IOException e) {
+                System.err.println("Failed to delete local image: " + e.getMessage());
+            }
         }
     }
 }
